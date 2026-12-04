@@ -86,6 +86,7 @@ type signingKey interface {
 	SerializeForHash(io.Writer) error
 	SerializeSignaturePrefix(io.Writer) error
 	serializeWithoutHeaders(io.Writer) error
+	serializeForSignatureHash(w io.Writer, sigVersion int) error
 }
 
 // NewRSAPublicKey returns a PublicKey that wraps the given rsa.PublicKey.
@@ -772,20 +773,40 @@ func (pk *PublicKey) SerializeForHash(w io.Writer) error {
 }
 
 // SerializeSignaturePrefix writes the prefix for this public key to the given Writer.
-// The prefix is used when calculating a signature over this public key. See
-// RFC 4880, section 5.2.4.
+// The prefix is used when calculating a signature of the same version as this
+// public key over it, and when calculating the key's fingerprint. See
+// RFC 9580, sections 5.2.4 and 5.5.4. Signatures of a different version than the
+// key must be framed according to the signature version instead.
 func (pk *PublicKey) SerializeSignaturePrefix(w io.Writer) error {
+	return pk.serializeSignaturePrefixForVersion(w, pk.defaultSignatureVersion())
+}
+
+// defaultSignatureVersion returns the signature version whose key framing
+// matches this key's own version.
+func (pk *PublicKey) defaultSignatureVersion() int {
+	if pk.Version >= 5 {
+		return pk.Version
+	}
+	return 4
+}
+
+// serializeSignaturePrefixForVersion writes the prefix for this public key as
+// hashed by a signature of version sigVersion. Per RFC 9580, section 5.2.4,
+// the framing depends on the version of the signature, not of the key:
+// When a v4 signature is made over a key, the hash data starts with the octet 0x99, followed by a two-octet length
+// of the key, and then the body of the key packet. When a v6 signature is made over a key, the hash data starts
+// with the salt, then octet 0x9B, followed by a four-octet length of the key, and then the body of the key packet.
+func (pk *PublicKey) serializeSignaturePrefixForVersion(w io.Writer, sigVersion int) error {
 	var pLength = pk.algorithmSpecificByteCount()
 	// version, timestamp, algorithm
 	pLength += versionSize + timestampSize + algorithmSize
 	if pk.Version >= 5 {
-		// key octet count (4).
+		// key octet count (4), which is part of the key packet body.
 		pLength += 4
+	}
+	if sigVersion >= 5 {
 		_, err := w.Write([]byte{
-			// When a v4 signature is made over a key, the hash data starts with the octet 0x99, followed by a two-octet length
-			// of the key, and then the body of the key packet. When a v6 signature is made over a key, the hash data starts
-			// with the salt, then octet 0x9B, followed by a four-octet length of the key, and then the body of the key packet.
-			0x95 + byte(pk.Version),
+			0x95 + byte(sigVersion),
 			byte(pLength >> 24),
 			byte(pLength >> 16),
 			byte(pLength >> 8),
@@ -793,10 +814,27 @@ func (pk *PublicKey) SerializeSignaturePrefix(w io.Writer) error {
 		})
 		return err
 	}
+	if pLength > 0xffff {
+		return errors.StructuralError("public key too large to be hashed by a v4 signature")
+	}
 	if _, err := w.Write([]byte{0x99, byte(pLength >> 8), byte(pLength)}); err != nil {
 		return err
 	}
 	return nil
+}
+
+// serializeForSignatureHash serializes the PublicKey to w with the packet
+// header format needed for hashing by a signature of version sigVersion.
+// A sigVersion of 0 means the signature version is unknown, in which case the
+// framing matching the key's own version is used.
+func (pk *PublicKey) serializeForSignatureHash(w io.Writer, sigVersion int) error {
+	if sigVersion == 0 {
+		sigVersion = pk.defaultSignatureVersion()
+	}
+	if err := pk.serializeSignaturePrefixForVersion(w, sigVersion); err != nil {
+		return err
+	}
+	return pk.serializeWithoutHeaders(w)
 }
 
 func (pk *PublicKey) Serialize(w io.Writer) (err error) {
@@ -1094,16 +1132,16 @@ func (pk *PublicKey) VerifySignature(signed hash.Hash, sig *Signature) (err erro
 
 // keySignatureHash returns a Hash of the message that needs to be signed for
 // pk to assert a subkey relationship to signed.
-func keySignatureHash(pk, signed signingKey, hashFunc hash.Hash) (h hash.Hash, err error) {
+func keySignatureHash(pk, signed signingKey, hashFunc hash.Hash, sigVersion int) (h hash.Hash, err error) {
 	h = hashFunc
 
-	// RFC 4880, section 5.2.4
-	err = pk.SerializeForHash(h)
+	// RFC 9580, section 5.2.4
+	err = pk.serializeForSignatureHash(h, sigVersion)
 	if err != nil {
 		return nil, err
 	}
 
-	err = signed.SerializeForHash(h)
+	err = signed.serializeForSignatureHash(h, sigVersion)
 	return
 }
 
@@ -1114,7 +1152,7 @@ func (pk *PublicKey) VerifyKeyHashTag(signed *PublicKey, sig *Signature) error {
 	if err != nil {
 		return err
 	}
-	h, err := keySignatureHash(pk, signed, preparedHash)
+	h, err := keySignatureHash(pk, signed, preparedHash, sig.Version)
 	if err != nil {
 		return err
 	}
@@ -1128,7 +1166,7 @@ func (pk *PublicKey) VerifyKeySignature(signed *PublicKey, sig *Signature) error
 	if err != nil {
 		return err
 	}
-	h, err := keySignatureHash(pk, signed, preparedHash)
+	h, err := keySignatureHash(pk, signed, preparedHash, sig.Version)
 	if err != nil {
 		return err
 	}
@@ -1149,7 +1187,7 @@ func (pk *PublicKey) VerifyKeySignature(signed *PublicKey, sig *Signature) error
 		// Verify the cross-signature. This is calculated over the same
 		// data as the main signature, so we cannot just recursively
 		// call signed.VerifyKeySignature(...)
-		if h, err = keySignatureHash(pk, signed, preparedHashEmbedded); err != nil {
+		if h, err = keySignatureHash(pk, signed, preparedHashEmbedded, sig.EmbeddedSignature.Version); err != nil {
 			return errors.StructuralError("error while hashing for cross-signature: " + err.Error())
 		}
 		if err := signed.VerifySignature(h, sig.EmbeddedSignature); err != nil {
@@ -1160,8 +1198,8 @@ func (pk *PublicKey) VerifyKeySignature(signed *PublicKey, sig *Signature) error
 	return nil
 }
 
-func keyRevocationHash(pk signingKey, hashFunc hash.Hash) (err error) {
-	return pk.SerializeForHash(hashFunc)
+func keyRevocationHash(pk signingKey, hashFunc hash.Hash, sigVersion int) (err error) {
+	return pk.serializeForSignatureHash(hashFunc, sigVersion)
 }
 
 // VerifyRevocationHashTag returns nil iff sig appears to be a plausible signature
@@ -1171,7 +1209,7 @@ func (pk *PublicKey) VerifyRevocationHashTag(sig *Signature) (err error) {
 	if err != nil {
 		return err
 	}
-	if err = keyRevocationHash(pk, preparedHash); err != nil {
+	if err = keyRevocationHash(pk, preparedHash, sig.Version); err != nil {
 		return err
 	}
 	return VerifyHashTag(preparedHash, sig)
@@ -1184,7 +1222,7 @@ func (pk *PublicKey) VerifyRevocationSignature(sig *Signature) (err error) {
 	if err != nil {
 		return err
 	}
-	if err = keyRevocationHash(pk, preparedHash); err != nil {
+	if err = keyRevocationHash(pk, preparedHash, sig.Version); err != nil {
 		return err
 	}
 	return pk.VerifySignature(preparedHash, sig)
@@ -1197,7 +1235,7 @@ func (pk *PublicKey) VerifySubkeyRevocationSignature(sig *Signature, signed *Pub
 	if err != nil {
 		return err
 	}
-	h, err := keySignatureHash(pk, signed, preparedHash)
+	h, err := keySignatureHash(pk, signed, preparedHash, sig.Version)
 	if err != nil {
 		return err
 	}
@@ -1206,13 +1244,10 @@ func (pk *PublicKey) VerifySubkeyRevocationSignature(sig *Signature, signed *Pub
 
 // userIdSignatureHash returns a Hash of the message that needs to be signed
 // to assert that pk is a valid key for id.
-func userIdSignatureHash(id string, pk *PublicKey, h hash.Hash) (err error) {
+func userIdSignatureHash(id string, pk *PublicKey, h hash.Hash, sigVersion int) (err error) {
 
-	// RFC 4880, section 5.2.4
-	if err := pk.SerializeSignaturePrefix(h); err != nil {
-		return err
-	}
-	if err := pk.serializeWithoutHeaders(h); err != nil {
+	// RFC 9580, section 5.2.4
+	if err := pk.serializeForSignatureHash(h, sigVersion); err != nil {
 		return err
 	}
 
@@ -1229,8 +1264,8 @@ func userIdSignatureHash(id string, pk *PublicKey, h hash.Hash) (err error) {
 }
 
 // directKeySignatureHash returns a Hash of the message that needs to be signed.
-func directKeySignatureHash(pk *PublicKey, h hash.Hash) (err error) {
-	return pk.SerializeForHash(h)
+func directKeySignatureHash(pk *PublicKey, h hash.Hash, sigVersion int) (err error) {
+	return pk.serializeForSignatureHash(h, sigVersion)
 }
 
 // VerifyUserIdHashTag returns nil iff sig appears to be a plausible signature over this
@@ -1240,7 +1275,7 @@ func (pk *PublicKey) VerifyUserIdHashTag(id string, sig *Signature) (err error) 
 	if err != nil {
 		return err
 	}
-	err = userIdSignatureHash(id, pk, preparedHash)
+	err = userIdSignatureHash(id, pk, preparedHash, sig.Version)
 	if err != nil {
 		return err
 	}
@@ -1254,7 +1289,7 @@ func (pk *PublicKey) VerifyUserIdSignature(id string, pub *PublicKey, sig *Signa
 	if err != nil {
 		return err
 	}
-	if err := userIdSignatureHash(id, pub, h); err != nil {
+	if err := userIdSignatureHash(id, pub, h, sig.Version); err != nil {
 		return err
 	}
 	return pk.VerifySignature(h, sig)
@@ -1267,7 +1302,7 @@ func (pk *PublicKey) VerifyDirectKeySignature(sig *Signature) (err error) {
 	if err != nil {
 		return err
 	}
-	if err := directKeySignatureHash(pk, h); err != nil {
+	if err := directKeySignatureHash(pk, h, sig.Version); err != nil {
 		return err
 	}
 	return pk.VerifySignature(h, sig)
