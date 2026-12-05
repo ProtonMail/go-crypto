@@ -8,10 +8,13 @@ package ecdh
 
 import (
 	"bytes"
+	goecdh "crypto/ecdh"
+	"crypto/subtle"
 	"errors"
 	"io"
 
 	"github.com/ProtonMail/go-crypto/openpgp/aes/keywrap"
+	pgperrors "github.com/ProtonMail/go-crypto/openpgp/errors"
 	"github.com/ProtonMail/go-crypto/openpgp/internal/algorithm"
 	"github.com/ProtonMail/go-crypto/openpgp/internal/ecc"
 )
@@ -119,14 +122,76 @@ func Encrypt(random io.Reader, pub *PublicKey, msg, curveOID, fingerprint []byte
 }
 
 func Decrypt(priv *PrivateKey, vsG, c, curveOID, fingerprint []byte) (msg []byte, err error) {
-	var m []byte
 	zb, err := priv.PublicKey.curve.Decaps(priv.curve.UnmarshalBytePoint(vsG), priv.D)
+	if err != nil {
+		return nil, err
+	}
+
+	return decryptWithSharedSecret(&priv.PublicKey, zb, c, curveOID, fingerprint)
+}
+
+// DecryptWithKeyExchanger decrypts an ECDH-encrypted session key like
+// Decrypt, but has kx perform the key agreement, so that the private key can
+// stay in a hardware token or another key store. kx must be the key
+// exchanger for pub: its curve and public key are checked first. The KDF
+// (RFC 6637, Section 8) and AES key unwrap (RFC 3394) are done here.
+//
+// On NIST curves, crypto/ecdh rejects an ephemeral point that is not on the
+// curve before kx sees it. On Curve25519 any 32-byte point is passed to kx,
+// and a low-order point is caught by rejecting the all-zero shared secret it
+// produces, as the software path does.
+//
+// Only the curves crypto/ecdh supports can be used: NIST P-256, P-384 and
+// P-521, and Curve25519.
+func DecryptWithKeyExchanger(kx goecdh.KeyExchanger, pub *PublicKey, vsG, c, curveOID, fingerprint []byte) (msg []byte, err error) {
+	if pub == nil || pub.curve == nil {
+		return nil, pgperrors.InvalidArgumentError("ecdh: missing public key")
+	}
+	curve := ecc.StdlibCurve(pub.curve)
+	if curve == nil {
+		return nil, pgperrors.UnsupportedError("ecdh: key exchanger not supported for curve " + pub.curve.GetCurveName())
+	}
+	kxPub := kx.PublicKey()
+	if kxPub == nil || kx.Curve() != curve || !bytes.Equal(kxPub.Bytes(), pub.Point) {
+		return nil, pgperrors.KeyInvalidError("ecdh: key exchanger does not match the public key")
+	}
+	ephemeral, err := curve.NewPublicKey(pub.curve.UnmarshalBytePoint(vsG))
+	if err != nil {
+		return nil, pgperrors.KeyInvalidError("ecdh: invalid ephemeral public key")
+	}
+	zb, err := kx.ECDH(ephemeral)
+	if err != nil {
+		return nil, err
+	}
+	// crypto/ecdh returns the X coordinate for NIST curves and rejects an
+	// all-zero X25519 result, but kx may be any implementation: check it.
+	if len(zb) != sharedSecretSize(curve, pub.Point) || (curve == goecdh.X25519() && subtle.ConstantTimeCompare(zb, make([]byte, len(zb))) == 1) {
+		return nil, pgperrors.KeyInvalidError("ecdh: key exchanger returned an invalid shared secret")
+	}
+
+	return decryptWithSharedSecret(pub, zb, c, curveOID, fingerprint)
+}
+
+// sharedSecretSize returns the size of the ECDH shared secret: the
+// Curve25519 output, or the X coordinate of an uncompressed NIST point.
+func sharedSecretSize(curve goecdh.Curve, point []byte) int {
+	if curve == goecdh.X25519() {
+		return 32
+	}
+	return (len(point) - 1) / 2
+}
+
+// decryptWithSharedSecret completes ECDH decryption given a pre-computed
+// shared secret, performing KDF and AES key unwrap.
+func decryptWithSharedSecret(pub *PublicKey, zb, c, curveOID, fingerprint []byte) ([]byte, error) {
+	var m []byte
+	var err error
 
 	// Try buildKey three times to workaround an old bug, see comments in buildKey.
 	for i := 0; i < 3; i++ {
 		var z []byte
 		// RFC6637 §8: "Compute Z = KDF( S, Z_len, Param );"
-		z, err = buildKey(&priv.PublicKey, zb, curveOID, fingerprint, i == 1, i == 2)
+		z, err = buildKey(pub, zb, curveOID, fingerprint, i == 1, i == 2)
 		if err != nil {
 			return nil, err
 		}

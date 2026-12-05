@@ -47,7 +47,10 @@ type PrivateKey struct {
 	s2k           func(out, in []byte)
 	aead          AEADMode // only relevant if S2KAEAD is enabled
 	// An *{rsa|dsa|elgamal|ecdh|ecdsa|ed25519|ed448}.PrivateKey or
-	// crypto.Signer/crypto.Decrypter (Decryptor RSA only).
+	// crypto.Signer/crypto.Decrypter (Decryptor RSA only) or
+	// crypto/ecdh.KeyExchanger (ECDH on NIST curves or Curve25519, and
+	// X25519). An external key, e.g. one in a hardware token, can also be
+	// set on a stub (dummy) key, to decrypt with it.
 	PrivateKey interface{}
 	iv         []byte
 
