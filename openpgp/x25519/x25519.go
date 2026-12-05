@@ -1,6 +1,8 @@
 package x25519
 
 import (
+	"bytes"
+	"crypto/ecdh"
 	"crypto/sha256"
 	"crypto/subtle"
 	"io"
@@ -129,6 +131,37 @@ func Decrypt(privateKey *PrivateKey, ephemeralPublicKey, ciphertext []byte) (enc
 	// Decrypt the session key with aes key wrapping
 	encodedSessionKey, err = keywrap.Unwrap(encryptionKey, ciphertext)
 	return
+}
+
+// DecryptWithKeyExchanger decrypts an encrypted session key like Decrypt,
+// but has kx perform the X25519 key agreement, so that the private key can
+// stay in a hardware token or another key store. kx must be the X25519 key
+// exchanger for publicKey. The HKDF and AES key unwrap of RFC 9580 are done
+// here. Any 32-byte ephemeral key is passed to kx; a low-order one is caught
+// by rejecting the all-zero shared secret it produces, as Decrypt does.
+func DecryptWithKeyExchanger(kx ecdh.KeyExchanger, publicKey *PublicKey, ephemeralPublicKey, ciphertext []byte) (encodedSessionKey []byte, err error) {
+	if publicKey == nil {
+		return nil, errors.InvalidArgumentError("x25519: missing public key")
+	}
+	kxPub := kx.PublicKey()
+	if kxPub == nil || kx.Curve() != ecdh.X25519() || !bytes.Equal(kxPub.Bytes(), publicKey.Point) {
+		return nil, errors.KeyInvalidError("x25519: key exchanger does not match the public key")
+	}
+	ephemeral, err := ecdh.X25519().NewPublicKey(ephemeralPublicKey)
+	if err != nil {
+		return nil, errors.KeyInvalidError("x25519: the public key has the wrong size")
+	}
+	shared, err := kx.ECDH(ephemeral)
+	if err != nil {
+		return nil, err
+	}
+	// crypto/ecdh rejects an all-zero result, but kx may be any
+	// implementation: check it.
+	if len(shared) != KeySize || constantTimeIsZero(shared) {
+		return nil, errors.KeyInvalidError("x25519: key exchanger returned an invalid shared secret")
+	}
+	encryptionKey := applyHKDF(ephemeralPublicKey, publicKey.Point, shared)
+	return keywrap.Unwrap(encryptionKey, ciphertext)
 }
 
 func applyHKDF(ephemeralPublicKey []byte, publicKey []byte, sharedSecret []byte) []byte {

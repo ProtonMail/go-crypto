@@ -7,9 +7,11 @@ package packet
 import (
 	"bytes"
 	"crypto"
+	goecdh "crypto/ecdh"
 	"crypto/rsa"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"math/big"
 	"strconv"
@@ -169,7 +171,9 @@ func (e *EncryptedKey) Decrypt(priv *PrivateKey, config *Config) error {
 	if e.Algo != priv.PubKeyAlgo {
 		return errors.InvalidArgumentError("cannot decrypt encrypted session key of type " + strconv.Itoa(int(e.Algo)) + " with private key of type " + strconv.Itoa(int(priv.PubKeyAlgo)))
 	}
-	if priv.Dummy() {
+	// A stub key (GNU dummy S2K, e.g. a subkey kept on a smartcard) has no
+	// secret key material, but the caller may attach a key held elsewhere.
+	if priv.Dummy() && !hasExternalDecryptionKey(priv) {
 		return errors.ErrDummyPrivateKey("dummy key found")
 	}
 
@@ -181,12 +185,29 @@ func (e *EncryptedKey) Decrypt(priv *PrivateKey, config *Config) error {
 	switch priv.PubKeyAlgo {
 	case PubKeyAlgoRSA, PubKeyAlgoRSAEncryptOnly:
 		// Supports both *rsa.PrivateKey and crypto.Decrypter
-		k := priv.PrivateKey.(crypto.Decrypter)
-		b, err = k.Decrypt(config.Random(), padToKeySize(k.Public().(*rsa.PublicKey), e.encryptedMPI1.Bytes()), nil)
+		k, ok := priv.PrivateKey.(crypto.Decrypter)
+		if !ok {
+			return wrongPrivateKeyType(priv)
+		}
+		pub, ok := k.Public().(*rsa.PublicKey)
+		if !ok {
+			return wrongPrivateKeyType(priv)
+		}
+		// A crypto.Decrypter may be a key held elsewhere, e.g. in a hardware
+		// token: if the public key is known, check that it is the key for
+		// this packet.
+		if want, ok := priv.PublicKey.PublicKey.(*rsa.PublicKey); ok && !pub.Equal(want) {
+			return errors.KeyInvalidError("rsa: private key does not match the public key")
+		}
+		b, err = k.Decrypt(config.Random(), padToKeySize(pub, e.encryptedMPI1.Bytes()), nil)
 	case PubKeyAlgoElGamal:
+		k, ok := priv.PrivateKey.(*elgamal.PrivateKey)
+		if !ok {
+			return wrongPrivateKeyType(priv)
+		}
 		c1 := new(big.Int).SetBytes(e.encryptedMPI1.Bytes())
 		c2 := new(big.Int).SetBytes(e.encryptedMPI2.Bytes())
-		b, err = elgamal.Decrypt(priv.PrivateKey.(*elgamal.PrivateKey), c1, c2)
+		b, err = elgamal.Decrypt(k, c1, c2)
 	case PubKeyAlgoECDH:
 		vsG := e.encryptedMPI1.Bytes()
 		m := e.encryptedMPI2.Bytes()
@@ -196,13 +217,45 @@ func (e *EncryptedKey) Decrypt(priv *PrivateKey, config *Config) error {
 			// For v5 the, the fingerprint must be restricted to 20 bytes
 			fp = fp[:20]
 		}
-		b, err = ecdh.Decrypt(priv.PrivateKey.(*ecdh.PrivateKey), vsG, m, oid, fp)
+		pub, ok := priv.PublicKey.PublicKey.(*ecdh.PublicKey)
+		if !ok {
+			return wrongPrivateKeyType(priv)
+		}
+		// Supports both *ecdh.PrivateKey and crypto/ecdh.KeyExchanger
+		switch k := priv.PrivateKey.(type) {
+		case *ecdh.PrivateKey:
+			b, err = ecdh.Decrypt(k, vsG, m, oid, fp)
+		case goecdh.KeyExchanger:
+			b, err = ecdh.DecryptWithKeyExchanger(k, pub, vsG, m, oid, fp)
+		default:
+			return wrongPrivateKeyType(priv)
+		}
 	case PubKeyAlgoX25519:
-		b, err = x25519.Decrypt(priv.PrivateKey.(*x25519.PrivateKey), e.ephemeralPublicEcc, e.encryptedSession)
+		// Supports both *x25519.PrivateKey and crypto/ecdh.KeyExchanger
+		switch k := priv.PrivateKey.(type) {
+		case *x25519.PrivateKey:
+			b, err = x25519.Decrypt(k, e.ephemeralPublicEcc, e.encryptedSession)
+		case goecdh.KeyExchanger:
+			pub, ok := priv.PublicKey.PublicKey.(*x25519.PublicKey)
+			if !ok {
+				return wrongPrivateKeyType(priv)
+			}
+			b, err = x25519.DecryptWithKeyExchanger(k, pub, e.ephemeralPublicEcc, e.encryptedSession)
+		default:
+			return wrongPrivateKeyType(priv)
+		}
 	case PubKeyAlgoX448:
-		b, err = x448.Decrypt(priv.PrivateKey.(*x448.PrivateKey), e.ephemeralPublicEcc, e.encryptedSession)
+		k, ok := priv.PrivateKey.(*x448.PrivateKey)
+		if !ok {
+			return wrongPrivateKeyType(priv)
+		}
+		b, err = x448.Decrypt(k, e.ephemeralPublicEcc, e.encryptedSession)
 	case PubKeyAlgoMlkem768X25519, PubKeyAlgoMlkem1024X448:
-		b, err = mlkem_ecdh.Decrypt(priv.PrivateKey.(*mlkem_ecdh.PrivateKey), e.ephemeralPublicMlKem, e.ephemeralPublicEcc, e.encryptedSession)
+		k, ok := priv.PrivateKey.(*mlkem_ecdh.PrivateKey)
+		if !ok {
+			return wrongPrivateKeyType(priv)
+		}
+		b, err = mlkem_ecdh.Decrypt(k, e.ephemeralPublicMlKem, e.ephemeralPublicEcc, e.encryptedSession)
 	default:
 		err = errors.InvalidArgumentError("cannot decrypt encrypted session key with private key of type " + strconv.Itoa(int(priv.PubKeyAlgo)))
 	}
@@ -634,4 +687,26 @@ func serializeEncryptedKeyMlkem(w io.Writer, rand io.Reader, header []byte, pub 
 	}
 
 	return mlkem_ecdh.EncodeFields(w, ecE, mlE, c, cipherFunc, version == 6)
+}
+
+// hasExternalDecryptionKey reports whether priv holds a decryption key kept
+// outside the library, such as in a hardware token, that can be used for its
+// algorithm: a crypto.Decrypter for RSA, or a crypto/ecdh.KeyExchanger for
+// ECDH and X25519.
+func hasExternalDecryptionKey(priv *PrivateKey) bool {
+	switch priv.PubKeyAlgo {
+	case PubKeyAlgoRSA, PubKeyAlgoRSAEncryptOnly:
+		_, ok := priv.PrivateKey.(crypto.Decrypter)
+		return ok
+	case PubKeyAlgoECDH, PubKeyAlgoX25519:
+		_, ok := priv.PrivateKey.(goecdh.KeyExchanger)
+		return ok
+	}
+	return false
+}
+
+// wrongPrivateKeyType reports private key material that does not match the
+// public key algorithm of priv.
+func wrongPrivateKeyType(priv *PrivateKey) error {
+	return errors.InvalidArgumentError(fmt.Sprintf("cannot decrypt encrypted session key with a private key of type %T for public key algorithm %d", priv.PrivateKey, priv.PubKeyAlgo))
 }
