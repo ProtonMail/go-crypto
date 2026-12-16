@@ -1105,7 +1105,7 @@ func (sig *Signature) SignUserId(id string, pub *PublicKey, priv *PrivateKey, co
 	if err != nil {
 		return err
 	}
-	if err := userIdSignatureHash(id, pub, prepareHash); err != nil {
+	if err := userIdSignatureHash(id, pub, prepareHash, sig.Version); err != nil {
 		return err
 	}
 	return sig.Sign(prepareHash, priv, config)
@@ -1123,7 +1123,7 @@ func (sig *Signature) SignDirectKeyBinding(pub *PublicKey, priv *PrivateKey, con
 	if err != nil {
 		return err
 	}
-	if err := directKeySignatureHash(pub, prepareHash); err != nil {
+	if err := directKeySignatureHash(pub, prepareHash, sig.Version); err != nil {
 		return err
 	}
 	return sig.Sign(prepareHash, priv, config)
@@ -1138,7 +1138,7 @@ func (sig *Signature) CrossSignKey(pub *PublicKey, hashKey *PublicKey, signingKe
 	if err != nil {
 		return err
 	}
-	h, err := keySignatureHash(hashKey, pub, prepareHash)
+	h, err := keySignatureHash(hashKey, pub, prepareHash, sig.Version)
 	if err != nil {
 		return err
 	}
@@ -1156,7 +1156,7 @@ func (sig *Signature) SignKey(pub *PublicKey, priv *PrivateKey, config *Config) 
 	if err != nil {
 		return err
 	}
-	h, err := keySignatureHash(&priv.PublicKey, pub, prepareHash)
+	h, err := keySignatureHash(&priv.PublicKey, pub, prepareHash, sig.Version)
 	if err != nil {
 		return err
 	}
@@ -1171,7 +1171,7 @@ func (sig *Signature) RevokeKey(pub *PublicKey, priv *PrivateKey, config *Config
 	if err != nil {
 		return err
 	}
-	if err := keyRevocationHash(pub, prepareHash); err != nil {
+	if err := keyRevocationHash(pub, prepareHash, sig.Version); err != nil {
 		return err
 	}
 	return sig.Sign(prepareHash, priv, config)
