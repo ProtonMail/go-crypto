@@ -77,7 +77,10 @@ func (c *x448) Encaps(rand io.Reader, point []byte) (ephemeral, sharedSecret []b
 		return nil, nil, err
 	}
 	copy(pk[:], point)
-	x448lib.Shared(&ss, &seed, &pk)
+	ok := x448lib.Shared(&ss, &seed, &pk)
+	if !ok {
+		return nil, nil, errors.KeyInvalidError("ecc: the public key is a low order point")
+	}
 
 	return e[:], ss[:], nil
 }
@@ -87,7 +90,10 @@ func (c *x448) Decaps(ephemeral, secret []byte) (sharedSecret []byte, err error)
 
 	copy(sk[:], secret)
 	copy(e[:], ephemeral)
-	x448lib.Shared(&ss, &sk, &e)
+	ok := x448lib.Shared(&ss, &sk, &e)
+	if !ok {
+		return nil, errors.KeyInvalidError("ecc: the public key is a low order point")
+	}
 
 	return ss[:], nil
 }
