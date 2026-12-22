@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"testing"
 )
 
@@ -13,13 +14,13 @@ func testCurve(t *testing.T, curve elliptic.Curve) {
 		t.Fatal(err)
 	}
 
-	msg := []byte("test")
-	r, s, err := ecdsa.Sign(rand.Reader, priv, msg)
+	digest := sha256.Sum256([]byte("test"))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if !ecdsa.Verify(&priv.PublicKey, msg, r, s) {
+	if !ecdsa.Verify(&priv.PublicKey, digest[:], r, s) {
 		t.Fatal("signature didn't verify.")
 	}
 }
