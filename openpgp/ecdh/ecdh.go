@@ -120,7 +120,14 @@ func Encrypt(random io.Reader, pub *PublicKey, msg, curveOID, fingerprint []byte
 
 func Decrypt(priv *PrivateKey, vsG, c, curveOID, fingerprint []byte) (msg []byte, err error) {
 	var m []byte
-	zb, err := priv.PublicKey.curve.Decaps(priv.curve.UnmarshalBytePoint(vsG), priv.D)
+	ephemeral := priv.curve.UnmarshalBytePoint(vsG)
+	if ephemeral == nil {
+		return nil, errors.New("ecdh: failed to parse ephemeral point")
+	}
+	zb, err := priv.PublicKey.curve.Decaps(ephemeral, priv.D)
+	if err != nil {
+		return nil, err
+	}
 
 	// Try buildKey three times to workaround an old bug, see comments in buildKey.
 	for i := 0; i < 3; i++ {

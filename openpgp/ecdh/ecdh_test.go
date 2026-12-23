@@ -34,6 +34,7 @@ func TestCurves(t *testing.T) {
 
 			priv := testGenerate(t, ECDHCurve)
 			testEncryptDecrypt(t, priv, curve.Oid.Bytes(), testFingerprint)
+			testDecryptInvalidEphemeral(t, priv, curve.Oid.Bytes(), testFingerprint)
 			testValidation(t, priv)
 			testDecryptInvalidPadding(t, priv, curve.Oid.Bytes(), testFingerprint)
 
@@ -96,6 +97,52 @@ func testDecryptInvalidPadding(t *testing.T, priv *PrivateKey, oid, fingerprint 
 
 	if _, err := Decrypt(priv, vsG, c, oid, fingerprint); err == nil {
 		t.Fatal("expected an error for invalid padding, got none")
+	}
+}
+
+// testDecryptInvalidEphemeral checks that a malformed ephemeral point is rejected
+// even if the session key is wrapped under a key derived from an empty shared secret.
+func testDecryptInvalidEphemeral(t *testing.T, priv *PrivateKey, oid, fingerprint []byte) {
+	z, err := buildKey(&priv.PublicKey, nil, oid, fingerprint, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	padded := []byte{'A', 'B', 'C', 'D', 'E', 'F', 'G', 0x01}
+	c, err := keywrap.Wrap(z, padded)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	valid := priv.PublicKey.curve.MarshalBytePoint(priv.PublicKey.Point)
+	for name, vsG := range map[string][]byte{
+		"empty":     {},
+		"truncated": valid[:len(valid)-1],
+		"too long":  append(append([]byte{}, valid...), 0x00),
+	} {
+		if _, err := Decrypt(priv, vsG, c, oid, fingerprint); err == nil {
+			t.Errorf("expected an error for %s ephemeral point, got none", name)
+		}
+	}
+}
+
+// The all-zero point has low order on curve25519, so no shared secret can be derived from it.
+func TestDecryptLowOrderEphemeralCurve25519(t *testing.T) {
+	priv := testGenerate(t, ecc.NewCurve25519())
+	oid, fingerprint := []byte{}, make([]byte, 20)
+
+	z, err := buildKey(&priv.PublicKey, nil, oid, fingerprint, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := keywrap.Wrap(z, []byte{'A', 'B', 'C', 'D', 'E', 'F', 'G', 0x01})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vsG := priv.PublicKey.curve.MarshalBytePoint(make([]byte, 32))
+	if _, err := Decrypt(priv, vsG, c, oid, fingerprint); err == nil {
+		t.Error("expected an error for a low-order ephemeral point, got none")
 	}
 }
 
