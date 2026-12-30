@@ -64,6 +64,11 @@ func (l *lineReader) Read(p []byte) (n int, err error) {
 
 	line, isPrefix, err := l.in.ReadLine()
 	if err != nil {
+		if err == io.EOF {
+			// The input ended before the checksum or armor trailer line.
+			l.eof = true
+			return 0, ArmorCorrupt
+		}
 		return
 	}
 	if isPrefix {
@@ -72,16 +77,19 @@ func (l *lineReader) Read(p []byte) (n int, err error) {
 	// Trim the line to remove any whitespace
 	line = bytes.TrimSpace(line)
 
-	if bytes.HasPrefix(line, armorEnd) {
+	if isArmorEndLine(line) {
 		l.eof = true
 		return 0, io.EOF
 	}
 
 	if len(line) == 5 && line[0] == '=' {
 		// This is the checksum line
-		// Don't check the checksum
-
+		// Don't check the checksum, but the armor trailer must follow it.
+		next, isPrefix, err := l.in.ReadLine()
 		l.eof = true
+		if err != nil || isPrefix || !isArmorEndLine(bytes.TrimSpace(next)) {
+			return 0, ArmorCorrupt
+		}
 		return 0, io.EOF
 	}
 
@@ -102,6 +110,14 @@ func (l *lineReader) Read(p []byte) (n int, err error) {
 	return
 }
 
+// isArmorEndLine reports whether line is a complete armor trailer line of the
+// form "-----END Type-----".
+func isArmorEndLine(line []byte) bool {
+	return bytes.HasPrefix(line, armorEnd) &&
+		bytes.HasSuffix(line, armorEndOfLine) &&
+		len(line) > len(armorEnd)+len(armorEndOfLine)
+}
+
 // openpgpReader passes Read calls to the underlying base64 decoder.
 type openpgpReader struct {
 	lReader   *lineReader
@@ -117,6 +133,9 @@ func (r *openpgpReader) Read(p []byte) (n int, err error) {
 // leading garbage. If it doesn't find a block, it will return nil, io.EOF. The
 // given Reader is not usable after calling this function: an arbitrary amount
 // of data may have been read past the end of the block.
+//
+// Decode returns as soon as the armor header has been read. Reading Body
+// fails with ArmorCorrupt if the input ends before the armor trailer line.
 func Decode(in io.Reader) (p *Block, err error) {
 	r := bufio.NewReaderSize(in, 100)
 	var line []byte
