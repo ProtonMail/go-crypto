@@ -229,7 +229,7 @@ func (e *Entity) CertificationKey(now time.Time, config *packet.Config) (Key, bo
 // CertificationKeyById return the Key for key certification with this
 // Entity and keyID.
 func (e *Entity) CertificationKeyById(now time.Time, id uint64, config *packet.Config) (Key, bool) {
-	key, err := e.signingKeyByIdUsage(now, id, packet.KeyFlagSign, config)
+	key, err := e.signingKeyByIdUsage(now, id, packet.KeyFlagCertify, config)
 	return key, err == nil
 }
 
