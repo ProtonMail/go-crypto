@@ -173,3 +173,59 @@ const armorWithWhitespace = `-----BEGIN PGP SIGNATURE-----
 	J0YF6lYvjcTVBtmQlYeOfZsz4EABEeBYe/rbDmJC
     =b+IB
 -----END PGP SIGNATURE-----`
+
+func TestDecodeTruncatedBody(t *testing.T) {
+	if _, err := io.ReadAll(mustDecode(t, armorExample1).Body); err != nil {
+		t.Fatalf("full block: %v", err)
+	}
+	for cut := 1; cut < len(armorExample1); cut++ {
+		prefix := armorExample1[:cut]
+		block, err := Decode(bytes.NewBufferString(prefix))
+		if err == io.EOF {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("cut %d: Decode: %v", cut, err)
+		}
+		if _, err := io.ReadAll(block.Body); err == nil {
+			t.Errorf("cut %d: body read succeeded, want an error", cut)
+		}
+	}
+}
+
+func TestDecodeTruncatedHeaderOnly(t *testing.T) {
+	block, err := Decode(bytes.NewBufferString("-----BEGIN PGP MESSAGE-----\n\n"))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if _, err := io.ReadAll(block.Body); err != ArmorCorrupt {
+		t.Fatalf("got error %v, want %v", err, ArmorCorrupt)
+	}
+}
+
+func TestDecodeChecksumWithoutTrailer(t *testing.T) {
+	body := armorExample1[:len(armorExample1)-len("-----END PGP SIGNATURE-----")]
+	block, err := Decode(bytes.NewBufferString(body))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if _, err := io.ReadAll(block.Body); err != ArmorCorrupt {
+		t.Fatalf("got error %v, want %v", err, ArmorCorrupt)
+	}
+	block, err = Decode(bytes.NewBufferString(body + "-----END PGP SIGNATURE-----"))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if _, err := io.ReadAll(block.Body); err != nil {
+		t.Fatalf("complete block: %v", err)
+	}
+}
+
+func mustDecode(t *testing.T, in string) *Block {
+	t.Helper()
+	block, err := Decode(bytes.NewBufferString(in))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	return block
+}
