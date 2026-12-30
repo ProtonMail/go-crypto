@@ -741,6 +741,39 @@ func TestIdVerification(t *testing.T) {
 	}
 }
 
+// TestSignIdentityWithSigningSubkey checks that a signer with a sign-only
+// subkey certifies another identity with its primary key, not the subkey.
+func TestSignIdentityWithSigningSubkey(t *testing.T) {
+	alice, err := NewEntity("Alice", "", "alice@example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.AddSigningSubkey(nil); err != nil {
+		t.Fatal(err)
+	}
+	bob, err := NewEntity("Bob", "", "bob@example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const identity = "Bob <bob@example.com>"
+	if err := bob.SignIdentity(identity, alice, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	certs := bob.Identities[identity].OtherCertifications
+	if len(certs) == 0 {
+		t.Fatal("no certification added to identity")
+	}
+	sig := certs[len(certs)-1].Packet
+	if sig.IssuerKeyId == nil || *sig.IssuerKeyId != alice.PrimaryKey.KeyId {
+		t.Fatalf("certification issued by key %v, want primary key %v", sig.IssuerKeyId, alice.PrimaryKey.KeyId)
+	}
+	if err := alice.PrimaryKey.VerifyUserIdSignature(identity, bob.PrimaryKey, sig); err != nil {
+		t.Fatalf("certification does not verify with primary key: %s", err)
+	}
+}
+
 func TestNewEntityWithDefaultHash(t *testing.T) {
 	for _, hash := range hashes {
 		c := &packet.Config{
