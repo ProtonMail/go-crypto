@@ -63,6 +63,16 @@ type MessageDetails struct {
 	// been consumed. Once EOF has been seen, the following fields are
 	// valid. (An authentication code failure is reported as a
 	// SignatureError error when reading from UnverifiedBody.)
+	//
+	// IsSigned only reports that a signature was claimed (for example by a
+	// one-pass-signature packet); it does not mean a signature was
+	// verified. In particular, a message naming an unknown signer, or
+	// carrying no signature packet at all, can read to EOF with
+	// IsSigned == true and SignatureError == nil while SignedBy and
+	// Signature are both nil. To treat a message as verified, check after
+	// EOF that SignedBy and Signature are non-nil and SignatureError is
+	// nil. Likewise, check IsEncrypted separately if the message was
+	// expected to be encrypted.
 	Signature            *packet.Signature   // the signature packet itself.
 	SignatureError       error               // nil if the signature is good.
 	UnverifiedSignatures []*packet.Signature // all other unverified signature packets.
