@@ -100,6 +100,11 @@ type keyEnvelopePair struct {
 // The given KeyRing should contain both public keys (for signature
 // verification) and, possibly encrypted, private keys for decrypting.
 // If config is nil, sensible defaults will be used.
+//
+// A nil error from ReadMessage does not by itself mean the message was
+// signed by a known key or was encrypted: see MessageDetails for the
+// fields that must be checked (after consuming UnverifiedBody to EOF)
+// before trusting the contents as verified or encrypted.
 func ReadMessage(r io.Reader, keyring KeyRing, prompt PromptFunction, config *packet.Config) (md *MessageDetails, err error) {
 	var p packet.Packet
 
